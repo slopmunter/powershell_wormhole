@@ -9,6 +9,8 @@ Usage examples:
   pwsh ./Invoke-Wormhole.ps1 receive -Code "12-apple-banana"
   pwsh ./Invoke-Wormhole.ps1 receive -Code "12-apple-banana" -OutFile ./download.bin -AcceptFile
   pwsh ./Invoke-Wormhole.ps1 send-file ./file.txt -DebugLog
+  pwsh ./Invoke-Wormhole.ps1 send "secret" -Tor
+  pwsh ./Invoke-Wormhole.ps1 send-file ./file.txt -TorSocks 127.0.0.1:9050
 
 Notes:
 - Text messages and single-file transfers interoperate with the Python client.
@@ -16,6 +18,9 @@ Notes:
   no Python or external crypto helper is required.
 - File data goes through the Transit relay (default tcp:magic-wormhole-transit.debian.net:4001),
   encrypted with keys derived from the wormhole session.
+- -Tor routes both the mailbox WebSocket and Transit through a local Tor SOCKS5
+  proxy, and avoids sharing direct connection addresses. -Tor auto-detects the
+  usual Tor control/SOCKS ports; use -TorSocks host:port to be explicit.
 - Directory transfer is not implemented (zip the directory first).
 #>
 param(
@@ -27,6 +32,9 @@ param(
   [string]$TransitRelay = "magic-wormhole-transit.debian.net:4001",
   [string]$OutFile,
   [switch]$AcceptFile,
+  [switch]$Tor,
+  [string]$TorSocks,
+  [string]$TorControlPort,
   [switch]$DebugLog
 )
 
@@ -631,6 +639,328 @@ namespace PSWormhole
 '@
 }
 
+# ---------------------------------------------------------------- tor (embedded C#)
+
+# SOCKS5 client and Tor control-port discovery for routed transfers.
+if (-not ("PSWormhole.Tor" -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+
+namespace PSWormhole
+{
+    public static class Tor
+    {
+        // Connect to targetHost:targetPort through a SOCKS5 proxy and return
+        // the established stream. Hostnames are passed to the proxy as domain
+        // names so DNS resolution happens at the proxy (important for Tor).
+        public static NetworkStream SocksConnect(string proxyHost, int proxyPort,
+                                                 string targetHost, int targetPort,
+                                                 int timeoutMs)
+        {
+            if (string.IsNullOrEmpty(targetHost)) throw new ArgumentException("target host is empty");
+            if (targetPort < 1 || targetPort > 65535) throw new ArgumentException("invalid target port");
+
+            Socket socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                IAsyncResult ar = socket.BeginConnect(proxyHost, proxyPort, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+                    throw new TimeoutException("SOCKS proxy connect timed out");
+                socket.EndConnect(ar);
+                socket.SendTimeout = timeoutMs;
+                socket.ReceiveTimeout = timeoutMs;
+
+                NetworkStream stream = new NetworkStream(socket, true);
+                stream.ReadTimeout = timeoutMs;
+                stream.WriteTimeout = timeoutMs;
+
+                // Greeting: SOCKS5, one method, no authentication.
+                WriteAll(stream, new byte[] { 5, 1, 0 });
+                byte[] greeting = ReadExact(stream, 2);
+                if (greeting[0] != 5) throw new Exception("proxy is not SOCKS5");
+                if (greeting[1] != 0) throw new Exception("SOCKS5 proxy requires authentication");
+
+                // Build CONNECT request.
+                byte addressType;
+                byte[] address;
+                IPAddress parsed;
+                if (IPAddress.TryParse(targetHost, out parsed) &&
+                    parsed.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    addressType = 1;
+                    address = parsed.GetAddressBytes();
+                }
+                else if (IPAddress.TryParse(targetHost, out parsed) &&
+                         parsed.AddressFamily == AddressFamily.InterNetworkV6)
+                {
+                    addressType = 4;
+                    address = parsed.GetAddressBytes();
+                }
+                else
+                {
+                    byte[] name = Encoding.ASCII.GetBytes(targetHost);
+                    if (name.Length > 255) throw new ArgumentException("target hostname too long");
+                    addressType = 3;
+                    address = new byte[name.Length + 1];
+                    address[0] = (byte)name.Length;
+                    Buffer.BlockCopy(name, 0, address, 1, name.Length);
+                }
+
+                byte[] request = new byte[4 + address.Length + 2];
+                request[0] = 5;
+                request[1] = 1; // CONNECT
+                request[2] = 0;
+                request[3] = addressType;
+                Buffer.BlockCopy(address, 0, request, 4, address.Length);
+                request[request.Length - 2] = (byte)(targetPort >> 8);
+                request[request.Length - 1] = (byte)(targetPort & 0xff);
+                WriteAll(stream, request);
+
+                byte[] reply = ReadExact(stream, 4);
+                if (reply[0] != 5) throw new Exception("bad SOCKS5 reply version");
+                if (reply[1] != 0)
+                    throw new Exception("SOCKS5 connect failed (code " + reply[1] + ")");
+
+                int extra;
+                if (reply[3] == 1) extra = 4 + 2;
+                else if (reply[3] == 4) extra = 16 + 2;
+                else if (reply[3] == 3)
+                {
+                    byte[] length = ReadExact(stream, 1);
+                    extra = length[0] + 2;
+                }
+                else throw new Exception("bad SOCKS5 address type");
+                ReadExact(stream, extra);
+                return stream;
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+
+        // Quick check whether host:port speaks SOCKS5 without authentication.
+        public static bool ProbeSocks(string proxyHost, int proxyPort, int timeoutMs)
+        {
+            try
+            {
+                using (Socket socket = new Socket(SocketType.Stream, ProtocolType.Tcp))
+                {
+                    IAsyncResult ar = socket.BeginConnect(proxyHost, proxyPort, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return false;
+                    socket.EndConnect(ar);
+                    socket.SendTimeout = timeoutMs;
+                    socket.ReceiveTimeout = timeoutMs;
+                    WriteAll(socket, new byte[] { 5, 1, 0 });
+                    byte[] reply = new byte[2];
+                    int got = 0;
+                    while (got < 2)
+                    {
+                        int n = socket.Receive(reply, got, 2 - got, SocketFlags.None);
+                        if (n <= 0) return false;
+                        got += n;
+                    }
+                    return reply[0] == 5 && reply[1] == 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Ask a Tor control port for its TCP SOCKS listener. Supports
+        // tcp:host:port, host:port and unix:/path endpoints, with cookie
+        // authentication when the control port requires it.
+        public static string ControlGetSocksPort(string endpoint, int timeoutMs)
+        {
+            using (Stream stream = OpenControlStream(endpoint, timeoutMs))
+            {
+                stream.ReadTimeout = timeoutMs;
+                stream.WriteTimeout = timeoutMs;
+                StreamReader reader = new StreamReader(stream, Encoding.ASCII, false, 4096, true);
+                StringBuilder request = new StringBuilder();
+                request.Append("PROTOCOLINFO 1\r\n");
+                WriteControl(stream, request.ToString());
+                string proto = ReadControlReply(reader);
+
+                string cookieFile = FindCookieFile(proto);
+                bool hasCookie = proto.IndexOf("COOKIE", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (hasCookie)
+                {
+                    if (string.IsNullOrEmpty(cookieFile) || !File.Exists(cookieFile))
+                        throw new Exception("Tor control requires a cookie file that cannot be read");
+                    byte[] cookie = File.ReadAllBytes(cookieFile);
+                    StringBuilder hex = new StringBuilder(cookie.Length * 2);
+                    foreach (byte b in cookie) hex.Append(b.ToString("x2"));
+                    WriteControl(stream, "AUTHENTICATE " + hex.ToString() + "\r\n");
+                    string auth = ReadControlReply(reader);
+                    if (!IsOk(auth)) throw new Exception("Tor control authentication failed");
+                }
+                else
+                {
+                    // Even with METHODS=NULL the control connection must authenticate.
+                    WriteControl(stream, "AUTHENTICATE\r\n");
+                    string auth = ReadControlReply(reader);
+                    if (!IsOk(auth)) throw new Exception("Tor control authentication failed");
+                }
+
+                WriteControl(stream, "GETINFO net/listeners/socks\r\n");
+                string info = ReadControlReply(reader);
+                if (!IsOk(info)) throw new Exception("Tor control GETINFO failed");
+
+                string[] pieces = info.Split('"');
+                for (int i = 1; i < pieces.Length; i += 2)
+                {
+                    string value = pieces[i].Trim();
+                    if (value.StartsWith("unix:", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (value.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase))
+                        value = value.Substring(4);
+                    int idx = value.LastIndexOf(':');
+                    if (idx > 0)
+                    {
+                        int port;
+                        if (int.TryParse(value.Substring(idx + 1), out port))
+                            return value.Substring(0, idx) + ":" + port;
+                    }
+                }
+                return null;
+            }
+        }
+
+        private static Stream OpenControlStream(string endpoint, int timeoutMs)
+        {
+            if (endpoint.StartsWith("unix:", StringComparison.OrdinalIgnoreCase))
+            {
+                string path = endpoint.Substring(5);
+                Socket socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+                try
+                {
+                    IAsyncResult ar = socket.BeginConnect(new UnixDomainSocketEndPoint(path), null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+                        throw new TimeoutException("Tor control connect timed out");
+                    socket.EndConnect(ar);
+                    socket.SendTimeout = timeoutMs;
+                    socket.ReceiveTimeout = timeoutMs;
+                    return new NetworkStream(socket, true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            }
+
+            string value = endpoint;
+            if (value.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase))
+                value = value.Substring(4);
+            int idx = value.LastIndexOf(':');
+            if (idx < 1) throw new ArgumentException("bad Tor control endpoint '" + endpoint + "'");
+            string host = value.Substring(0, idx);
+            if (host.StartsWith("[") && host.EndsWith("]"))
+                host = host.Substring(1, host.Length - 2);
+            int port;
+            if (!int.TryParse(value.Substring(idx + 1), out port))
+                throw new ArgumentException("bad Tor control port in '" + endpoint + "'");
+
+            Socket tcp = new Socket(SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                IAsyncResult ar = tcp.BeginConnect(host, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+                    throw new TimeoutException("Tor control connect timed out");
+                tcp.EndConnect(ar);
+                tcp.SendTimeout = timeoutMs;
+                tcp.ReceiveTimeout = timeoutMs;
+                return new NetworkStream(tcp, true);
+            }
+            catch
+            {
+                tcp.Dispose();
+                throw;
+            }
+        }
+
+        private static string FindCookieFile(string proto)
+        {
+            string marker = "COOKIEFILE=\"";
+            int start = proto.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (start < 0) return null;
+            start += marker.Length;
+            int end = proto.IndexOf('"', start);
+            if (end < 0) return null;
+            return proto.Substring(start, end - start);
+        }
+
+        private static bool IsOk(string reply)
+        {
+            return reply.TrimStart().StartsWith("250", StringComparison.Ordinal);
+        }
+
+        private static string ReadControlReply(StreamReader reader)
+        {
+            StringBuilder all = new StringBuilder();
+            while (true)
+            {
+                string line = reader.ReadLine();
+                if (line == null) throw new IOException("Tor control connection closed");
+                all.AppendLine(line);
+                if (line.Length >= 4 && line[3] == '-') continue;
+                if (line.Length >= 4 && line[3] == '+')
+                {
+                    while (true)
+                    {
+                        string data = reader.ReadLine();
+                        if (data == null) throw new IOException("Tor control connection closed");
+                        if (data == ".") break;
+                        all.AppendLine(data);
+                    }
+                    continue;
+                }
+                return all.ToString();
+            }
+        }
+
+        private static void WriteControl(Stream stream, string text)
+        {
+            WriteAll(stream, Encoding.ASCII.GetBytes(text));
+        }
+
+        private static void WriteAll(Stream stream, byte[] data)
+        {
+            stream.Write(data, 0, data.Length);
+            stream.Flush();
+        }
+
+        private static void WriteAll(Socket socket, byte[] data)
+        {
+            int offset = 0;
+            while (offset < data.Length)
+                offset += socket.Send(data, offset, data.Length - offset, SocketFlags.None);
+        }
+
+        private static byte[] ReadExact(NetworkStream stream, int count)
+        {
+            byte[] buffer = new byte[count];
+            int offset = 0;
+            while (offset < count)
+            {
+                int read = stream.Read(buffer, offset, count - offset);
+                if (read <= 0) throw new Exception("SOCKS proxy closed the connection");
+                offset += read;
+            }
+            return buffer;
+        }
+    }
+}
+'@
+}
+
 function Invoke-PakeStart($W, [string]$Code) {
   $pw = [Text.Encoding]::UTF8.GetBytes($Code)
   $id = [Text.Encoding]::UTF8.GetBytes([string]$W.AppId)
@@ -751,6 +1081,69 @@ function MakeWords($n) {
   } finally { $rng.Dispose() }
 }
 
+# ---------------------------------------------------------------- tor
+
+function Convert-TorSocksEndpoint([string]$Value, [string]$Label) {
+  $v = $Value.Trim()
+  if ($v -match '^(?i)tcp:') { $v = $v.Substring(4) }
+  $idx = $v.LastIndexOf(":")
+  if ($idx -lt 1) { throw "bad $Label '$Value' (expected host:port)" }
+  $h = $v.Substring(0, $idx).Trim()
+  if ($h.StartsWith("[") -and $h.EndsWith("]")) { $h = $h.Substring(1, $h.Length - 2) }
+  if (-not $h) { throw "bad $Label host in '$Value'" }
+  $p = 0
+  if (-not [int]::TryParse($v.Substring($idx + 1), [ref]$p) -or $p -lt 1 -or $p -gt 65535) {
+    throw "bad $Label port in '$Value'"
+  }
+  return @{ Host = $h; Port = $p; Display = ($h + ":" + $p) }
+}
+
+function Resolve-TorSocks([string]$Socks, [string]$ControlPort) {
+  if ($Socks) {
+    $ep = Convert-TorSocksEndpoint $Socks "Tor SOCKS endpoint"
+    Dbg "tor: using configured SOCKS5 proxy $($ep.Display)"
+    return $ep
+  }
+
+  if ($ControlPort) {
+    Dbg "tor: querying control port $ControlPort"
+    try {
+      $hp = [PSWormhole.Tor]::ControlGetSocksPort($ControlPort, 5000)
+    } catch {
+      throw "cannot query Tor control port '$ControlPort': $($_.Exception.Message)"
+    }
+    if (-not $hp) { throw "Tor control port '$ControlPort' did not report a TCP SOCKS listener" }
+    $ep = Convert-TorSocksEndpoint $hp "Tor SOCKS endpoint"
+    Dbg "tor: control port reports SOCKS5 proxy $($ep.Display)"
+    return $ep
+  }
+
+  $candidates = @()
+  if (-not $IsWindows) { $candidates += "unix:/var/run/tor/control" }
+  $candidates += "tcp:127.0.0.1:9051", "tcp:127.0.0.1:9151"
+  foreach ($c in $candidates) {
+    try {
+      $hp = [PSWormhole.Tor]::ControlGetSocksPort($c, 3000)
+      if ($hp) {
+        $ep = Convert-TorSocksEndpoint $hp "Tor SOCKS endpoint"
+        Dbg "tor: $c reports SOCKS5 proxy $($ep.Display)"
+        return $ep
+      }
+    } catch {
+      Dbg "tor: control endpoint $c unavailable ($($_.Exception.Message))"
+    }
+  }
+
+  foreach ($hp in @("127.0.0.1:9050", "127.0.0.1:9150")) {
+    $ep = Convert-TorSocksEndpoint $hp "Tor SOCKS endpoint"
+    if ([PSWormhole.Tor]::ProbeSocks($ep.Host, $ep.Port, 1000)) {
+      Dbg "tor: found SOCKS5 proxy at $($ep.Display)"
+      return $ep
+    }
+  }
+  throw "Tor requested but no SOCKS5 proxy was found. Start Tor, or pass -TorSocks host:port (or -TorControlPort tcp:host:port)."
+}
+
 # ---------------------------------------------------------------- mailbox
 
 function Send-Ws($W, $obj) {
@@ -787,6 +1180,11 @@ function Connect-Mailbox($W) {
   Dbg "connecting to $($W.MailboxUrl) (appid=$($W.AppId), crypto=embedded-csharp)"
   $W.Ws = [Net.WebSockets.ClientWebSocket]::new()
   $W.Cts = [Threading.CancellationTokenSource]::new()
+  if ($W.TorEnabled) {
+    $proxyUri = "socks5://$($W.TorSocksHost):$($W.TorSocksPort)"
+    $W.Ws.Options.Proxy = [Net.WebProxy]::new($proxyUri)
+    Dbg "mailbox: routing through SOCKS5 proxy $($W.TorSocksHost):$($W.TorSocksPort)"
+  }
   $null = $W.Ws.ConnectAsync([Uri]$W.MailboxUrl, $W.Cts.Token).GetAwaiter().GetResult()
   $W.Side = RandSide
   Dbg "my side=$($W.Side)"
@@ -975,20 +1373,31 @@ function Connect-Transit($W, [string]$role) {
   $hostName = $relay.Substring(0, $idx)
   $port = [int]$relay.Substring($idx + 1)
   Dbg "transit: connecting to relay $hostName`:$port as $role (side=$($W.TransitSide))"
-  $tcp = [Net.Sockets.TcpClient]::new()
-  try {
-    $task = $tcp.ConnectAsync($hostName, $port)
-    if (-not $task.Wait(20000)) { throw "transit relay connect timeout" }
-    if ($tcp.Connected -ne $true) { throw "transit relay not connected" }
-  } catch {
-    try { $tcp.Dispose() } catch {}
-    throw "cannot connect to transit relay $hostName`:$port : $($_.Exception.Message)"
+  if ($W.TorEnabled) {
+    Dbg "transit: routing through SOCKS5 proxy $($W.TorSocksHost):$($W.TorSocksPort)"
+    try {
+      $stream = [PSWormhole.Tor]::SocksConnect($W.TorSocksHost, $W.TorSocksPort, $hostName, $port, 30000)
+    } catch {
+      throw "cannot connect to transit relay $hostName`:$port through Tor: $($_.Exception.Message)"
+    }
+    $W.Tcp = $null
+    $W.Stream = $stream
+  } else {
+    $tcp = [Net.Sockets.TcpClient]::new()
+    try {
+      $task = $tcp.ConnectAsync($hostName, $port)
+      if (-not $task.Wait(20000)) { throw "transit relay connect timeout" }
+      if ($tcp.Connected -ne $true) { throw "transit relay not connected" }
+    } catch {
+      try { $tcp.Dispose() } catch {}
+      throw "cannot connect to transit relay $hostName`:$port : $($_.Exception.Message)"
+    }
+    $stream = $tcp.GetStream()
+    $W.Tcp = $tcp
+    $W.Stream = $stream
   }
-  $stream = $tcp.GetStream()
   $stream.ReadTimeout = 120000
   $stream.WriteTimeout = 120000
-  $W.Tcp = $tcp
-  $W.Stream = $stream
 
   $token = Derive-Key $W.TransitKey "transit_relay_token" 32
   $line = "please relay $token for side $($W.TransitSide)`n"
@@ -1127,10 +1536,20 @@ function Receive-FileOverTransit($W, [long]$filesize, [string]$destPath) {
 
 Write-Host "Magic Wormhole (PowerShell) <-> Python interop" -ForegroundColor Cyan
 
+$torEnabled = [bool]($Tor -or $TorSocks -or $TorControlPort)
+$torEndpoint = $null
+if ($torEnabled) {
+  $torEndpoint = Resolve-TorSocks -Socks $TorSocks -ControlPort $TorControlPort
+  Write-Host "Using Tor SOCKS5 proxy $($torEndpoint.Display)" -ForegroundColor Cyan
+}
+
 $W = @{
   MailboxUrl = $MailboxUrl
   AppId = $AppId
   TransitRelay = $TransitRelay
+  TorEnabled = $torEnabled
+  TorSocksHost = $null
+  TorSocksPort = 0
   Side = $null
   KeyHex = $null
   Spake = $null
@@ -1141,6 +1560,10 @@ $W = @{
   Cts = $null
   Tcp = $null
   Stream = $null
+}
+if ($torEndpoint) {
+  $W.TorSocksHost = [string]$torEndpoint.Host
+  $W.TorSocksPort = [int]$torEndpoint.Port
 }
 
 try {
@@ -1280,6 +1703,7 @@ try {
   }
 }
 finally {
+  try { if ($W.Stream) { $W.Stream.Dispose() } } catch {}
   try { if ($W.Tcp) { $W.Tcp.Dispose() } } catch {}
   try { if ($W.Ws) { $W.Ws.Dispose() } } catch {}
   try { if ($W.Cts) { $W.Cts.Dispose() } } catch {}
