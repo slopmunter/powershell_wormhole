@@ -102,6 +102,32 @@ def main():
                 pt = box.decrypt(body)
                 print(json.dumps({"ok": True, "plaintext_b64": base64.b64encode(pt).decode("ascii")}), flush=True)
                 continue
+            if op == "derive_key":
+                kraw = bytes.fromhex(req["key_hex"])
+                purpose = req["purpose"].encode("utf-8") if isinstance(req["purpose"], str) else bytes(req["purpose"])
+                length = int(req.get("length", 32))
+                out = hkdf_derive(kraw, purpose, length)
+                print(json.dumps({"ok": True, "key_hex": out.hex()}), flush=True)
+                continue
+            if op == "encrypt_nonce":
+                kraw = bytes.fromhex(req["key_hex"])
+                nonce = bytes.fromhex(req["nonce_hex"])
+                pt = base64.b64decode(req["plaintext_b64"])
+                box = SecretBox(kraw)
+                ct = box.encrypt(pt, nonce)
+                print(json.dumps({"ok": True, "body_hex": ct.hex()}), flush=True)
+                continue
+            if op == "decrypt_nonce":
+                kraw = bytes.fromhex(req["key_hex"])
+                expected = bytes.fromhex(req["nonce_hex"])
+                body = bytes.fromhex(req["body_hex"])
+                box = SecretBox(kraw)
+                pt = box.decrypt(body)
+                if body[:SecretBox.NONCE_SIZE] != expected:
+                    print(json.dumps({"ok": False, "error": "nonce mismatch"}), flush=True)
+                    continue
+                print(json.dumps({"ok": True, "plaintext_b64": base64.b64encode(pt).decode("ascii")}), flush=True)
+                continue
             if op == "reset":
                 sp = None
                 key = None
