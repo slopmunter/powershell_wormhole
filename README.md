@@ -2,12 +2,11 @@
 
 A self-contained PowerShell 7 client for [Magic Wormhole](https://magic-wormhole.readthedocs.io/) that interoperates with the Python CLI (`wormhole`) for **text messages and single-file transfers**, using the same mailbox relay, PAKE, phase encryption, and Transit relay.
 
-All cryptography is implemented in C# embedded in `Invoke-Wormhole.ps1` and compiled in memory with `Add-Type` at startup. **No Python installation, crypto helper executable, or external dependency is required.**
+All cryptography is implemented in C# embedded in `wormhole.ps1` and compiled in memory with `Add-Type` at startup. **No Python installation, crypto helper executable, or external dependency is required.**
 
 ## What's included
 
-- `Invoke-Wormhole.ps1` — main script; contains the complete SPAKE2 / HKDF / NaCl SecretBox implementation (C#) plus the mailbox and Transit clients
-- `wormhole.ps1` — thin wrapper around `Invoke-Wormhole.ps1` (same behavior; handy name)
+- `wormhole` — main script; contains the complete SPAKE2 / HKDF / NaCl SecretBox implementation (C#) plus the mailbox and Transit clients
 
 ## Requirements
 
@@ -43,30 +42,30 @@ These match `magic-wormhole` exactly and are implemented natively:
 ### Send and receive text
 
 ```powershell
-pwsh ./Invoke-Wormhole.ps1 send "Hello from PowerShell"
+pwsh ./wormhole.ps1 send "Hello from PowerShell"
 # or: pwsh ./wormhole.ps1 send "Hello from PowerShell"
 ```
 
 This prints a **wormhole code** (e.g. `12-apple-banana`). Give it to the receiver.
 
 ```powershell
-pwsh ./Invoke-Wormhole.ps1 receive
+pwsh ./wormhole.ps1 receive
 # or
-pwsh ./Invoke-Wormhole.ps1 receive -Code "12-apple-banana"
+pwsh ./wormhole.ps1 receive -Code "12-apple-banana"
 ```
 
 ### Send and receive a file
 
 ```powershell
-pwsh ./Invoke-Wormhole.ps1 send-file ./photo.jpg
+pwsh ./wormhole.ps1 send-file ./photo.jpg
 # note the printed wormhole code
 ```
 
 ```powershell
-pwsh ./Invoke-Wormhole.ps1 receive -Code "12-apple-banana" -AcceptFile
+pwsh ./wormhole.ps1 receive -Code "12-apple-banana" -AcceptFile
 # saves to ./photo.jpg
 # choose a path or directory with -OutFile:
-pwsh ./Invoke-Wormhole.ps1 receive -Code "12-apple-banana" -AcceptFile -OutFile ./downloads/
+pwsh ./wormhole.ps1 receive -Code "12-apple-banana" -AcceptFile -OutFile ./downloads/
 ```
 
 Without `-AcceptFile`, the receiver shows the filename/size and asks `Accept? [Y/n]`.
@@ -82,11 +81,11 @@ The transfer is verified end-to-end: the receiver sends back a Transit record wi
 ```
 
 ```powershell
-pwsh ./Invoke-Wormhole.ps1 receive -Code "7-guitar-clockwork"
+pwsh ./wormhole.ps1 receive -Code "7-guitar-clockwork"
 ```
 
 ```powershell
-pwsh ./Invoke-Wormhole.ps1 send "hello from powershell"   # note the code
+pwsh ./wormhole.ps1 send "hello from powershell"   # note the code
 ```
 
 ```bash
@@ -100,11 +99,11 @@ pwsh ./Invoke-Wormhole.ps1 send "hello from powershell"   # note the code
 ```
 
 ```powershell
-pwsh ./Invoke-Wormhole.ps1 receive -Code "19-finicky-pluto" -AcceptFile -OutFile ./pyfile.bin
+pwsh ./wormhole.ps1 receive -Code "19-finicky-pluto" -AcceptFile -OutFile ./pyfile.bin
 ```
 
 ```powershell
-pwsh ./Invoke-Wormhole.ps1 send-file ./psfile.bin   # note the code
+pwsh ./wormhole.ps1 send-file ./psfile.bin   # note the code
 ```
 
 ```bash
@@ -129,5 +128,4 @@ pwsh ./Invoke-Wormhole.ps1 send-file ./psfile.bin   # note the code
 
 ## Files
 
-- `Invoke-Wormhole.ps1` — main CLI, including the embedded C# crypto
-- `wormhole.ps1` — wrapper with `-Mode send|receive|send-file -Text ... -Code ...`
+- `wormhole.ps1` — main CLI, including the embedded C# crypto
