@@ -13,11 +13,6 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$HelperExe = Join-Path $ScriptDir "wormhole_crypto_helper.exe"
-$Helper = Join-Path $ScriptDir "wormhole_crypto_helper.py"
-$UseExe = Test-Path $HelperExe
-
 $script:DbgOn = [bool]$DebugLog
 function Dbg([string]$msg) {
   if ($script:DbgOn) { Write-Host "[dbg] $msg" -ForegroundColor DarkGray }
@@ -34,58 +29,614 @@ function Get-Prop($obj, [string]$name) {
   return $p.Value
 }
 
-# ---------------------------------------------------------------- crypto helper
+# ---------------------------------------------------------------- crypto (embedded C#)
 
-$script:CryptoProc = $null
-function Start-CryptoHelper {
-  if ($script:CryptoProc -and -not $script:CryptoProc.HasExited) { return }
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  if ($script:UseExe) {
-    $psi.FileName = $script:HelperExe
-    $psi.Arguments = $null
-  } else {
-    $Py = "pswormhole/.venv/bin/python"
-    if (-not (Test-Path $Py)) {
-      if (Get-Command python3 -ErrorAction SilentlyContinue) { $Py = "python3" }
-      elseif (Get-Command python -ErrorAction SilentlyContinue) { $Py = "python" }
-      else { throw "No crypto helper available: build wormhole_crypto_helper.exe or install Python 3 with spake2/PyNaCl/cryptography." }
+# Everything cryptographic is implemented here in C#: SPAKE2 over Ed25519,
+# HKDF-SHA256, and NaCl SecretBox (XSalsa20-Poly1305). No Python or external
+# helper process is required.
+if (-not ("PSWormhole.Crypto" -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Numerics;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace PSWormhole
+{
+    public static class Crypto
+    {
+        // ------------------------------------------------------------ basics
+
+        public static byte[] RandomBytes(int n)
+        {
+            byte[] b = new byte[n];
+            RandomNumberGenerator.Fill(b);
+            return b;
+        }
+
+        public static byte[] Sha256(byte[] data)
+        {
+            using (SHA256 h = SHA256.Create())
+            {
+                return h.ComputeHash(data);
+            }
+        }
+
+        public static bool BytesEqual(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
+
+        public static byte[] Hkdf(byte[] ikm, byte[] info, int length)
+        {
+            if (length < 0 || length > 255 * 32) throw new ArgumentOutOfRangeException("length");
+            byte[] prk;
+            using (HMACSHA256 extract = new HMACSHA256(new byte[0]))
+            {
+                prk = extract.ComputeHash(ikm);
+            }
+            byte[] okm = new byte[length];
+            byte[] t = new byte[0];
+            int pos = 0;
+            byte counter = 1;
+            while (pos < length)
+            {
+                byte[] input = new byte[t.Length + info.Length + 1];
+                Buffer.BlockCopy(t, 0, input, 0, t.Length);
+                Buffer.BlockCopy(info, 0, input, t.Length, info.Length);
+                input[input.Length - 1] = counter;
+                using (HMACSHA256 expand = new HMACSHA256(prk))
+                {
+                    t = expand.ComputeHash(input);
+                }
+                int take = Math.Min(32, length - pos);
+                Buffer.BlockCopy(t, 0, okm, pos, take);
+                pos += take;
+                counter++;
+            }
+            return okm;
+        }
+
+        public static byte[] PhaseKey(byte[] key, string side, string phase)
+        {
+            byte[] sideHash = Sha256(Encoding.ASCII.GetBytes(side));
+            byte[] phaseHash = Sha256(Encoding.ASCII.GetBytes(phase));
+            byte[] prefix = Encoding.ASCII.GetBytes("wormhole:phase:");
+            byte[] info = new byte[prefix.Length + 64];
+            Buffer.BlockCopy(prefix, 0, info, 0, prefix.Length);
+            Buffer.BlockCopy(sideHash, 0, info, prefix.Length, 32);
+            Buffer.BlockCopy(phaseHash, 0, info, prefix.Length + 32, 32);
+            return Hkdf(key, info, 32);
+        }
+
+        // ------------------------------------------------------------ Salsa20 / SecretBox
+
+        private const uint Sigma0 = 0x61707865; // "expa"
+        private const uint Sigma1 = 0x3320646e; // "nd 3"
+        private const uint Sigma2 = 0x79622d32; // "2-by"
+        private const uint Sigma3 = 0x6b206574; // "te k"
+
+        private static uint Rotl(uint v, int c)
+        {
+            return (v << c) | (v >> (32 - c));
+        }
+
+        private static void DoubleRound(uint[] x)
+        {
+            // column rounds
+            x[4] ^= Rotl(x[0] + x[12], 7); x[8] ^= Rotl(x[4] + x[0], 9);
+            x[12] ^= Rotl(x[8] + x[4], 13); x[0] ^= Rotl(x[12] + x[8], 18);
+            x[9] ^= Rotl(x[5] + x[1], 7); x[13] ^= Rotl(x[9] + x[5], 9);
+            x[1] ^= Rotl(x[13] + x[9], 13); x[5] ^= Rotl(x[1] + x[13], 18);
+            x[14] ^= Rotl(x[10] + x[6], 7); x[2] ^= Rotl(x[14] + x[10], 9);
+            x[6] ^= Rotl(x[2] + x[14], 13); x[10] ^= Rotl(x[6] + x[2], 18);
+            x[3] ^= Rotl(x[15] + x[11], 7); x[7] ^= Rotl(x[3] + x[15], 9);
+            x[11] ^= Rotl(x[7] + x[3], 13); x[15] ^= Rotl(x[11] + x[7], 18);
+            // row rounds
+            x[1] ^= Rotl(x[0] + x[3], 7); x[2] ^= Rotl(x[1] + x[0], 9);
+            x[3] ^= Rotl(x[2] + x[1], 13); x[0] ^= Rotl(x[3] + x[2], 18);
+            x[6] ^= Rotl(x[5] + x[4], 7); x[7] ^= Rotl(x[6] + x[5], 9);
+            x[4] ^= Rotl(x[7] + x[6], 13); x[5] ^= Rotl(x[4] + x[7], 18);
+            x[11] ^= Rotl(x[10] + x[9], 7); x[8] ^= Rotl(x[11] + x[10], 9);
+            x[9] ^= Rotl(x[8] + x[11], 13); x[10] ^= Rotl(x[9] + x[8], 18);
+            x[12] ^= Rotl(x[15] + x[14], 7); x[13] ^= Rotl(x[12] + x[15], 9);
+            x[14] ^= Rotl(x[13] + x[12], 13); x[15] ^= Rotl(x[14] + x[13], 18);
+        }
+
+        private static uint Load32(byte[] b, int off)
+        {
+            return (uint)(b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24));
+        }
+
+        private static void Store32(byte[] b, int off, uint v)
+        {
+            b[off] = (byte)v;
+            b[off + 1] = (byte)(v >> 8);
+            b[off + 2] = (byte)(v >> 16);
+            b[off + 3] = (byte)(v >> 24);
+        }
+
+        private static byte[] HSalsa20(byte[] key, byte[] input16)
+        {
+            uint[] x = new uint[16];
+            x[0] = Sigma0; x[5] = Sigma1; x[10] = Sigma2; x[15] = Sigma3;
+            x[1] = Load32(key, 0); x[2] = Load32(key, 4); x[3] = Load32(key, 8); x[4] = Load32(key, 12);
+            x[11] = Load32(key, 16); x[12] = Load32(key, 20); x[13] = Load32(key, 24); x[14] = Load32(key, 28);
+            x[6] = Load32(input16, 0); x[7] = Load32(input16, 4); x[8] = Load32(input16, 8); x[9] = Load32(input16, 12);
+            for (int i = 0; i < 10; i++) DoubleRound(x);
+            byte[] outb = new byte[32];
+            Store32(outb, 0, x[0]); Store32(outb, 4, x[5]); Store32(outb, 8, x[10]); Store32(outb, 12, x[15]);
+            Store32(outb, 16, x[6]); Store32(outb, 20, x[7]); Store32(outb, 24, x[8]); Store32(outb, 28, x[9]);
+            return outb;
+        }
+
+        private static void SalsaBlock(uint[] state, byte[] block)
+        {
+            uint[] x = new uint[16];
+            Array.Copy(state, x, 16);
+            for (int i = 0; i < 10; i++) DoubleRound(x);
+            for (int i = 0; i < 16; i++) Store32(block, i * 4, x[i] + state[i]);
+        }
+
+        private static byte[] Salsa20Stream(byte[] key, byte[] nonce8, int length)
+        {
+            uint[] state = new uint[16];
+            state[0] = Sigma0; state[5] = Sigma1; state[10] = Sigma2; state[15] = Sigma3;
+            state[1] = Load32(key, 0); state[2] = Load32(key, 4); state[3] = Load32(key, 8); state[4] = Load32(key, 12);
+            state[11] = Load32(key, 16); state[12] = Load32(key, 20); state[13] = Load32(key, 24); state[14] = Load32(key, 28);
+            state[6] = Load32(nonce8, 0); state[7] = Load32(nonce8, 4);
+            state[8] = 0; state[9] = 0;
+
+            byte[] outb = new byte[length];
+            byte[] block = new byte[64];
+            int off = 0;
+            ulong counter = 0;
+            while (off < length)
+            {
+                state[8] = (uint)counter;
+                state[9] = (uint)(counter >> 32);
+                SalsaBlock(state, block);
+                int take = Math.Min(64, length - off);
+                Buffer.BlockCopy(block, 0, outb, off, take);
+                off += take;
+                counter++;
+            }
+            return outb;
+        }
+
+        private static byte[] XSalsa20Stream(byte[] key, byte[] nonce, int length)
+        {
+            byte[] in16 = new byte[16];
+            byte[] in8 = new byte[8];
+            Buffer.BlockCopy(nonce, 0, in16, 0, 16);
+            Buffer.BlockCopy(nonce, 16, in8, 0, 8);
+            byte[] subkey = HSalsa20(key, in16);
+            return Salsa20Stream(subkey, in8, length);
+        }
+
+        private static byte[] Poly1305(byte[] key, byte[] msg)
+        {
+            byte[] rBytes = new byte[16];
+            byte[] sBytes = new byte[16];
+            Buffer.BlockCopy(key, 0, rBytes, 0, 16);
+            Buffer.BlockCopy(key, 16, sBytes, 0, 16);
+            rBytes[3] &= 15; rBytes[7] &= 15; rBytes[11] &= 15; rBytes[15] &= 15;
+            rBytes[4] &= 252; rBytes[8] &= 252; rBytes[12] &= 252;
+
+            BigInteger r = new BigInteger(rBytes, isUnsigned: true);
+            BigInteger s = new BigInteger(sBytes, isUnsigned: true);
+            BigInteger p = (BigInteger.One << 130) - 5;
+            BigInteger acc = BigInteger.Zero;
+
+            for (int off = 0; off < msg.Length; off += 16)
+            {
+                int n = Math.Min(16, msg.Length - off);
+                byte[] block = new byte[n + 1];
+                Buffer.BlockCopy(msg, off, block, 0, n);
+                block[n] = 1;
+                BigInteger m = new BigInteger(block, isUnsigned: true);
+                acc = ((acc + m) * r) % p;
+            }
+
+            BigInteger tag = (acc + s) & ((BigInteger.One << 128) - 1);
+            byte[] tagBytes = tag.ToByteArray(isUnsigned: true);
+            byte[] outb = new byte[16];
+            Buffer.BlockCopy(tagBytes, 0, outb, 0, Math.Min(16, tagBytes.Length));
+            return outb;
+        }
+
+        public static byte[] SecretBoxSeal(byte[] key, byte[] nonce, byte[] plaintext)
+        {
+            if (key == null || key.Length != 32) throw new ArgumentException("SecretBox key must be 32 bytes");
+            if (nonce == null || nonce.Length != 24) throw new ArgumentException("SecretBox nonce must be 24 bytes");
+            byte[] stream = XSalsa20Stream(key, nonce, 32 + plaintext.Length);
+            byte[] polyKey = new byte[32];
+            Buffer.BlockCopy(stream, 0, polyKey, 0, 32);
+            byte[] ct = new byte[plaintext.Length];
+            for (int i = 0; i < plaintext.Length; i++) ct[i] = (byte)(plaintext[i] ^ stream[32 + i]);
+            byte[] tag = Poly1305(polyKey, ct);
+            byte[] outp = new byte[16 + ct.Length];
+            Buffer.BlockCopy(tag, 0, outp, 0, 16);
+            Buffer.BlockCopy(ct, 0, outp, 16, ct.Length);
+            return outp;
+        }
+
+        public static byte[] SecretBoxOpen(byte[] key, byte[] nonce, byte[] boxed)
+        {
+            if (key == null || key.Length != 32) throw new ArgumentException("SecretBox key must be 32 bytes");
+            if (nonce == null || nonce.Length != 24) throw new ArgumentException("SecretBox nonce must be 24 bytes");
+            if (boxed == null || boxed.Length < 16) throw new ArgumentException("SecretBox ciphertext too short");
+            byte[] ct = new byte[boxed.Length - 16];
+            byte[] tag = new byte[16];
+            Buffer.BlockCopy(boxed, 0, tag, 0, 16);
+            Buffer.BlockCopy(boxed, 16, ct, 0, ct.Length);
+            byte[] stream = XSalsa20Stream(key, nonce, 32 + ct.Length);
+            byte[] polyKey = new byte[32];
+            Buffer.BlockCopy(stream, 0, polyKey, 0, 32);
+            byte[] expected = Poly1305(polyKey, ct);
+            if (!BytesEqual(tag, expected)) throw new CryptographicException("SecretBox authentication failed");
+            byte[] pt = new byte[ct.Length];
+            for (int i = 0; i < ct.Length; i++) pt[i] = (byte)(ct[i] ^ stream[32 + i]);
+            return pt;
+        }
+
+        public static byte[] SecretBoxSealNonce(byte[] key, byte[] plaintext)
+        {
+            byte[] nonce = RandomBytes(24);
+            byte[] boxed = SecretBoxSeal(key, nonce, plaintext);
+            return Combine(nonce, boxed);
+        }
+
+        public static byte[] SecretBoxOpenNonce(byte[] key, byte[] body)
+        {
+            if (body == null || body.Length < 24 + 16) throw new ArgumentException("SecretBox message too short");
+            byte[] nonce = new byte[24];
+            byte[] boxed = new byte[body.Length - 24];
+            Buffer.BlockCopy(body, 0, nonce, 0, 24);
+            Buffer.BlockCopy(body, 24, boxed, 0, boxed.Length);
+            return SecretBoxOpen(key, nonce, boxed);
+        }
+
+        public static byte[] CounterNonce(ulong counter)
+        {
+            byte[] n = new byte[24];
+            for (int i = 0; i < 8; i++) n[23 - i] = (byte)(counter >> (8 * i));
+            return n;
+        }
+
+        public static byte[] SecretBoxSealCounter(byte[] key, ulong counter, byte[] plaintext)
+        {
+            byte[] nonce = CounterNonce(counter);
+            return Combine(nonce, SecretBoxSeal(key, nonce, plaintext));
+        }
+
+        public static byte[] SecretBoxOpenCounter(byte[] key, ulong counter, byte[] body)
+        {
+            if (body == null || body.Length < 24 + 16) throw new ArgumentException("SecretBox message too short");
+            byte[] nonce = new byte[24];
+            Buffer.BlockCopy(body, 0, nonce, 0, 24);
+            if (!BytesEqual(nonce, CounterNonce(counter)))
+                throw new CryptographicException("transit record nonce mismatch");
+            return SecretBoxOpenNonce(key, body);
+        }
+
+        public static byte[] Combine(byte[] a, byte[] b)
+        {
+            byte[] r = new byte[a.Length + b.Length];
+            Buffer.BlockCopy(a, 0, r, 0, a.Length);
+            Buffer.BlockCopy(b, 0, r, a.Length, b.Length);
+            return r;
+        }
+
+        // ------------------------------------------------------------ Ed25519 group
+
+        private static readonly BigInteger Q = BigInteger.Pow(2, 255) - 19;
+        private static readonly BigInteger L = BigInteger.Pow(2, 252) + BigInteger.Parse("27742317777372353535851937790883648493");
+        private static readonly BigInteger DVal = Mod(-121665 * BigInteger.ModPow(121666, Q - 2, Q));
+        private static readonly BigInteger SqrtM1 = BigInteger.ModPow(2, (Q - 1) / 4, Q);
+
+        private sealed class Point
+        {
+            public BigInteger X, Y, Z, T;
+            public Point(BigInteger x, BigInteger y, BigInteger z, BigInteger t)
+            {
+                X = x; Y = y; Z = z; T = t;
+            }
+        }
+
+        private static BigInteger Mod(BigInteger x)
+        {
+            BigInteger r = x % Q;
+            return r.Sign < 0 ? r + Q : r;
+        }
+
+        private static Point IdentityPoint()
+        {
+            return new Point(0, 1, 1, 0);
+        }
+
+        private static bool IsExtendedZero(Point p)
+        {
+            BigInteger x = Mod(p.X);
+            BigInteger y = Mod(p.Y);
+            BigInteger z = Mod(p.Z);
+            return x.IsZero && y == z && !y.IsZero;
+        }
+
+        private static Point PointDouble(Point p)
+        {
+            BigInteger A = Mod(p.X * p.X);
+            BigInteger B = Mod(p.Y * p.Y);
+            BigInteger C = Mod(2 * p.Z * p.Z);
+            BigInteger D = Mod(-A);
+            BigInteger J = Mod(p.X + p.Y);
+            BigInteger E = Mod(J * J - A - B);
+            BigInteger G = Mod(D + B);
+            BigInteger F = Mod(G - C);
+            BigInteger H = Mod(D - B);
+            return new Point(Mod(E * F), Mod(G * H), Mod(F * G), Mod(E * H));
+        }
+
+        private static Point PointAdd(Point p1, Point p2)
+        {
+            BigInteger A = Mod((p1.Y - p1.X) * (p2.Y - p2.X));
+            BigInteger B = Mod((p1.Y + p1.X) * (p2.Y + p2.X));
+            BigInteger C = Mod(p1.T * (2 * DVal) * p2.T);
+            BigInteger D = Mod(p1.Z * 2 * p2.Z);
+            BigInteger E = Mod(B - A);
+            BigInteger F = Mod(D - C);
+            BigInteger G = Mod(D + C);
+            BigInteger H = Mod(B + A);
+            return new Point(Mod(E * F), Mod(G * H), Mod(F * G), Mod(E * H));
+        }
+
+        private static Point PointNegate(Point p)
+        {
+            return new Point(Mod(-p.X), p.Y, p.Z, Mod(-p.T));
+        }
+
+        private static Point ScalarMult(Point p, BigInteger n)
+        {
+            if (n.Sign < 0) throw new ArgumentOutOfRangeException("n");
+            Point r = IdentityPoint();
+            int bits = (int)n.GetBitLength();
+            for (int i = bits - 1; i >= 0; i--)
+            {
+                r = PointDouble(r);
+                if (!((n >> i) & BigInteger.One).IsZero) r = PointAdd(r, p);
+            }
+            return r;
+        }
+
+        private static BigInteger XRecover(BigInteger y)
+        {
+            BigInteger yy = Mod(y * y);
+            BigInteger num = Mod(yy - 1);
+            BigInteger den = Mod(DVal * yy + 1);
+            BigInteger xx = Mod(num * BigInteger.ModPow(den, Q - 2, Q));
+            BigInteger x = BigInteger.ModPow(xx, (Q + 3) / 8, Q);
+            if (!Mod(x * x - xx).IsZero) x = Mod(x * SqrtM1);
+            if (!x.IsEven) x = Q - x;
+            return x;
+        }
+
+        private static bool IsOnCurve(BigInteger x, BigInteger y)
+        {
+            BigInteger xx = Mod(x * x);
+            BigInteger yy = Mod(y * y);
+            return Mod(-xx + yy - 1 - DVal * xx * yy).IsZero;
+        }
+
+        private static BigInteger FromLittleEndian(byte[] b)
+        {
+            byte[] copy = new byte[b.Length + 1];
+            Buffer.BlockCopy(b, 0, copy, 0, b.Length);
+            return new BigInteger(copy, isUnsigned: true);
+        }
+
+        private static BigInteger FromBigEndian(byte[] b)
+        {
+            byte[] rev = new byte[b.Length];
+            for (int i = 0; i < b.Length; i++) rev[i] = b[b.Length - 1 - i];
+            return FromLittleEndian(rev);
+        }
+
+        private static byte[] EncodePoint(Point p)
+        {
+            BigInteger zi = BigInteger.ModPow(Mod(p.Z), Q - 2, Q);
+            BigInteger x = Mod(p.X * zi);
+            BigInteger y = Mod(p.Y * zi);
+            byte[] outb = new byte[32];
+            byte[] yb = y.ToByteArray(isUnsigned: true);
+            Buffer.BlockCopy(yb, 0, outb, 0, Math.Min(32, yb.Length));
+            if (!x.IsEven) outb[31] |= 0x80;
+            return outb;
+        }
+
+        private static Point DecodePoint(byte[] b)
+        {
+            if (b.Length != 32) throw new ArgumentException("encoded point must be 32 bytes");
+            bool sign = (b[31] & 0x80) != 0;
+            byte[] yb = new byte[32];
+            Buffer.BlockCopy(b, 0, yb, 0, 32);
+            yb[31] &= 0x7f;
+            BigInteger y = FromLittleEndian(yb);
+            if (y >= Q) throw new ArgumentException("encoded point is not on the curve");
+            BigInteger x = XRecover(y);
+            if (sign != !x.IsEven) x = Q - x;
+            if (!IsOnCurve(x, y)) throw new ArgumentException("encoded point is not on the curve");
+            Point point = new Point(x, y, 1, Mod(x * y));
+            if (!IsExtendedZero(ScalarMult(point, L)))
+                throw new ArgumentException("encoded point is not in the prime-order subgroup");
+            return point;
+        }
+
+        private static Point ArbitraryElement(byte[] seed)
+        {
+            byte[] h = Hkdf(seed, Encoding.ASCII.GetBytes("SPAKE2 arbitrary element"), 48);
+            BigInteger y = FromBigEndian(h) % Q;
+            for (int plus = 0; ; plus++)
+            {
+                BigInteger yp = Mod(y + plus);
+                BigInteger x = XRecover(yp);
+                if (!IsOnCurve(x, yp)) continue;
+                Point p = new Point(x, yp, 1, Mod(x * yp));
+                Point p8 = ScalarMult(p, 8);
+                if (IsExtendedZero(p8)) continue;
+                return p8;
+            }
+        }
+
+        private static readonly Point BasePoint;
+        private static readonly Point SPoint;
+
+        static Crypto()
+        {
+            BigInteger by = Mod(4 * BigInteger.ModPow(5, Q - 2, Q));
+            BigInteger bx = XRecover(by);
+            BasePoint = new Point(bx, by, 1, Mod(bx * by));
+            SPoint = ArbitraryElement(Encoding.ASCII.GetBytes("symmetric"));
+        }
+
+        private static BigInteger PasswordToScalar(byte[] pw)
+        {
+            byte[] h = Hkdf(pw, Encoding.ASCII.GetBytes("SPAKE2 pw"), 48);
+            return FromBigEndian(h) % L;
+        }
+
+        private static BigInteger RandomScalar()
+        {
+            return FromBigEndian(RandomBytes(64)) % L;
+        }
+
+        public static string DebugBaseHex()
+        {
+            return ToHex(EncodePoint(BasePoint));
+        }
+
+        public static string DebugSHex()
+        {
+            return ToHex(EncodePoint(SPoint));
+        }
+
+        public static string ToHex(byte[] b)
+        {
+            StringBuilder sb = new StringBuilder(b.Length * 2);
+            for (int i = 0; i < b.Length; i++) sb.Append(b[i].ToString("x2"));
+            return sb.ToString();
+        }
+
+        // ------------------------------------------------------------ SPAKE2 symmetric
+
+        public sealed class Spake2Symmetric
+        {
+            private readonly byte[] pw;
+            private readonly byte[] id;
+            private BigInteger xy;
+            private byte[] outboundPoint;
+            private bool started;
+            private bool finished;
+
+            public Spake2Symmetric(byte[] password, byte[] idSymmetric)
+            {
+                if (password == null) throw new ArgumentNullException("password");
+                if (idSymmetric == null) throw new ArgumentNullException("idSymmetric");
+                pw = (byte[])password.Clone();
+                id = (byte[])idSymmetric.Clone();
+            }
+
+            public byte[] Start()
+            {
+                if (started) throw new InvalidOperationException("SPAKE2 Start() may only be called once");
+                started = true;
+                xy = RandomScalar();
+                Point X = ScalarMult(BasePoint, xy);
+                Point W = ScalarMult(SPoint, PasswordToScalar(pw));
+                outboundPoint = EncodePoint(PointAdd(X, W));
+                byte[] msg = new byte[33];
+                msg[0] = (byte)'S';
+                Buffer.BlockCopy(outboundPoint, 0, msg, 1, 32);
+                return msg;
+            }
+
+            public byte[] Finish(byte[] inboundSideAndMessage)
+            {
+                if (!started) throw new InvalidOperationException("call Start() before Finish()");
+                if (finished) throw new InvalidOperationException("SPAKE2 Finish() may only be called once");
+                finished = true;
+                if (inboundSideAndMessage == null || inboundSideAndMessage.Length != 33)
+                    throw new ArgumentException("SPAKE2 peer message must be 33 bytes");
+                if (inboundSideAndMessage[0] != (byte)'S')
+                    throw new ArgumentException("SPAKE2 peer message has an unexpected side byte");
+                byte[] inboundPoint = new byte[32];
+                Buffer.BlockCopy(inboundSideAndMessage, 1, inboundPoint, 0, 32);
+                if (Crypto.BytesEqual(inboundPoint, outboundPoint))
+                    throw new CryptographicException("SPAKE2 reflection detected");
+
+                Point Y = DecodePoint(inboundPoint);
+                Point W = ScalarMult(SPoint, PasswordToScalar(pw));
+                Point K = ScalarMult(PointAdd(Y, PointNegate(W)), xy);
+                byte[] kBytes = EncodePoint(K);
+
+                byte[] pwHash = Crypto.Sha256(pw);
+                byte[] idHash = Crypto.Sha256(id);
+                byte[] first, second;
+                if (CompareBytes(inboundPoint, outboundPoint) <= 0) { first = inboundPoint; second = outboundPoint; }
+                else { first = outboundPoint; second = inboundPoint; }
+
+                byte[] transcript = new byte[32 + 32 + 32 + 32 + 32];
+                int off = 0;
+                Buffer.BlockCopy(pwHash, 0, transcript, off, 32); off += 32;
+                Buffer.BlockCopy(idHash, 0, transcript, off, 32); off += 32;
+                Buffer.BlockCopy(first, 0, transcript, off, 32); off += 32;
+                Buffer.BlockCopy(second, 0, transcript, off, 32); off += 32;
+                Buffer.BlockCopy(kBytes, 0, transcript, off, 32);
+                return Crypto.Sha256(transcript);
+            }
+
+            private static int CompareBytes(byte[] a, byte[] b)
+            {
+                for (int i = 0; i < a.Length; i++)
+                {
+                    if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+                }
+                return 0;
+            }
+        }
     }
-    $psi.FileName = $Py
-    $psi.Arguments = "`"$Helper`""
-  }
-  $psi.RedirectStandardInput = $true
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
-  $psi.UseShellExecute = $false
-  $script:CryptoProc = [System.Diagnostics.Process]::Start($psi)
 }
-function Stop-CryptoHelper {
-  try {
-    if ($script:CryptoProc -and -not $script:CryptoProc.HasExited) {
-      try { $script:CryptoProc.StandardInput.Close() } catch {}
-      $script:CryptoProc.WaitForExit(2000) | Out-Null
-      if (-not $script:CryptoProc.HasExited) { $script:CryptoProc.Kill() }
-    }
-  } catch {}
-  $script:CryptoProc = $null
+'@
 }
-function Call-Crypto($req) {
-  Start-CryptoHelper
-  $json = ($req | ConvertTo-Json -Depth 10 -Compress)
-  Dbg ("helper <- op={0} {1}" -f $req.op, (Short $json 300))
-  $script:CryptoProc.StandardInput.WriteLine($json)
-  $script:CryptoProc.StandardInput.Flush()
-  $line = $script:CryptoProc.StandardOutput.ReadLine()
-  if ($null -eq $line) {
-    $err = ""
-    try { $err = $script:CryptoProc.StandardError.ReadToEnd() } catch {}
-    if ($script:DbgOn -and $err) { Write-Host "[dbg] helper stderr: $err" -ForegroundColor DarkYellow }
-    throw "helper exited unexpectedly. stderr: $err"
-  }
-  Dbg ("helper -> op={0} {1}" -f $req.op, (Short $line 300))
-  $resp = $line | ConvertFrom-Json
-  if (-not $resp.ok) { throw "helper error: $($resp.error)" }
-  return $resp
+
+function Invoke-PakeStart($W, [string]$Code) {
+  $pw = [Text.Encoding]::UTF8.GetBytes($Code)
+  $id = [Text.Encoding]::UTF8.GetBytes([string]$W.AppId)
+  $W.Spake = [PSWormhole.Crypto+Spake2Symmetric]::new($pw, $id)
+  return [PSWormhole.Crypto]::ToHex($W.Spake.Start())
+}
+
+function Invoke-PakeFinish($W, [string]$peerMsgHex) {
+  $key = $W.Spake.Finish([Convert]::FromHexString($peerMsgHex))
+  $W.KeyHex = [PSWormhole.Crypto]::ToHex($key)
+  $verifier = [PSWormhole.Crypto]::ToHex([PSWormhole.Crypto]::Sha256($key))
+  Dbg ("PAKE key=$(Short $W.KeyHex 16) verifier=$(Short $verifier 16)")
+}
+
+function Encrypt-PhaseHex($W, [string]$side, [string]$phase, [byte[]]$plaintext) {
+  $key = [Convert]::FromHexString([string]$W.KeyHex)
+  $phaseKey = [PSWormhole.Crypto]::PhaseKey($key, $side, $phase)
+  $body = [PSWormhole.Crypto]::SecretBoxSealNonce($phaseKey, $plaintext)
+  return [PSWormhole.Crypto]::ToHex($body)
+}
+
+function Decrypt-PhaseBytes($W, [string]$side, [string]$phase, [string]$bodyHex) {
+  $key = [Convert]::FromHexString([string]$W.KeyHex)
+  $phaseKey = [PSWormhole.Crypto]::PhaseKey($key, $side, $phase)
+  $body = [Convert]::FromHexString($bodyHex)
+  return ,([PSWormhole.Crypto]::SecretBoxOpenNonce($phaseKey, $body))
 }
 
 # ---------------------------------------------------------------- small utils
@@ -135,7 +686,7 @@ function Recv-Ws($W) {
 }
 
 function Connect-Mailbox($W) {
-  Dbg "connecting to $($W.MailboxUrl) (appid=$($W.AppId), helperExe=$UseExe)"
+  Dbg "connecting to $($W.MailboxUrl) (appid=$($W.AppId), crypto=embedded-csharp)"
   $W.Ws = [Net.WebSockets.ClientWebSocket]::new()
   $W.Cts = [Threading.CancellationTokenSource]::new()
   $null = $W.Ws.ConnectAsync([Uri]$W.MailboxUrl, $W.Cts.Token).GetAwaiter().GetResult()
@@ -178,12 +729,6 @@ function Send-Close($W, $mood = "happy") {
 
 # ---------------------------------------------------------------- wormhole crypto
 
-function Start-Pake($W, $Code) {
-  return Call-Crypto @{op="pake_start"; password=$Code; appid=$W.AppId}
-}
-function Finish-Pake($W, $Code, $peerMsgHex) {
-  return Call-Crypto @{op="pake_finish"; password=$Code; peer_msg_hex=$peerMsgHex}
-}
 function Encode-PakeBody([string]$myMsgHex) {
   $json = @{ pake_v1 = $myMsgHex } | ConvertTo-Json -Compress
   return Convert-BytesToHex ([Text.Encoding]::UTF8.GetBytes($json))
@@ -206,43 +751,36 @@ function Wait-PeerPhase($W, [string]$phase, [int]$timeoutSec = 300) {
 }
 
 function Invoke-PakeSender($W, $Code) {
-  $ps = Start-Pake $W $Code
-  Send-Ws $W @{type="add"; phase="pake"; body=(Encode-PakeBody $ps.my_msg_hex)}
+  $myMsgHex = Invoke-PakeStart $W $Code
+  Send-Ws $W @{type="add"; phase="pake"; body=(Encode-PakeBody $myMsgHex)}
   $peer = Wait-PeerPhase $W "pake" 300
-  $pf = Finish-Pake $W $Code (Decode-PakeBody ([string]$peer.body))
-  $W.KeyHex = [string]$pf.key_hex
-  Dbg ("PAKE key=$(Short $W.KeyHex 16) verifier=$(Short ([string]$pf.verifier_hex) 16)")
+  Invoke-PakeFinish $W (Decode-PakeBody ([string]$peer.body))
 }
 
 function Invoke-PakeReceiver($W, $Code) {
   $peer = Wait-PeerPhase $W "pake" 300
-  $ps = Start-Pake $W $Code
-  Send-Ws $W @{type="add"; phase="pake"; body=(Encode-PakeBody $ps.my_msg_hex)}
-  $pf = Finish-Pake $W $Code (Decode-PakeBody ([string]$peer.body))
-  $W.KeyHex = [string]$pf.key_hex
-  Dbg ("PAKE key=$(Short $W.KeyHex 16) verifier=$(Short ([string]$pf.verifier_hex) 16)")
+  $myMsgHex = Invoke-PakeStart $W $Code
+  Send-Ws $W @{type="add"; phase="pake"; body=(Encode-PakeBody $myMsgHex)}
+  Invoke-PakeFinish $W (Decode-PakeBody ([string]$peer.body))
 }
 
 function Send-Version($W) {
   $verJson = '{"app_versions":{}}'
-  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($verJson))
-  $enc = Call-Crypto @{op="encrypt"; key_hex=$W.KeyHex; side=$W.Side; phase="version"; plaintext_b64=$b64}
-  Send-Ws $W @{type="add"; phase="version"; body=$enc.body_hex}
+  $bodyHex = Encrypt-PhaseHex $W ([string]$W.Side) "version" ([Text.Encoding]::UTF8.GetBytes($verJson))
+  Send-Ws $W @{type="add"; phase="version"; body=$bodyHex}
 }
 
 function Send-AppData($W, $obj) {
   $json = $obj | ConvertTo-Json -Depth 10 -Compress
-  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
   $phase = [string]$W.TxPhase
   $W.TxPhase = [int]$W.TxPhase + 1
   Dbg ("app -> phase=$phase $json")
-  $enc = Call-Crypto @{op="encrypt"; key_hex=$W.KeyHex; side=$W.Side; phase=$phase; plaintext_b64=$b64}
-  Send-Ws $W @{type="add"; phase=$phase; body=$enc.body_hex}
+  $bodyHex = Encrypt-PhaseHex $W ([string]$W.Side) $phase ([Text.Encoding]::UTF8.GetBytes($json))
+  Send-Ws $W @{type="add"; phase=$phase; body=$bodyHex}
 }
 
 function Decrypt-AppData($W, $side, $phase, $bodyHex) {
-  $dec = Call-Crypto @{op="decrypt"; key_hex=$W.KeyHex; side=[string]$side; phase=[string]$phase; body_hex=[string]$bodyHex}
-  $bytes = [Convert]::FromBase64String($dec.plaintext_b64)
+  $bytes = Decrypt-PhaseBytes $W ([string]$side) ([string]$phase) ([string]$bodyHex)
   $json = [Text.Encoding]::UTF8.GetString($bytes)
   return ($json | ConvertFrom-Json)
 }
@@ -268,8 +806,9 @@ function Wait-AppAnswer($W, [int]$timeoutSec = 300) {
 # ---------------------------------------------------------------- transit
 
 function Derive-Key([string]$keyHex, [string]$purpose, [int]$length = 32) {
-  $r = Call-Crypto @{op="derive_key"; key_hex=$keyHex; purpose=$purpose; length=$length}
-  return [string]$r.key_hex
+  $key = [Convert]::FromHexString($keyHex)
+  $info = [Text.Encoding]::UTF8.GetBytes($purpose)
+  return [PSWormhole.Crypto]::ToHex([PSWormhole.Crypto]::Hkdf($key, $info, $length))
 }
 
 function New-TransitHint($RelayHost, [int]$RelayPort) {
@@ -384,16 +923,11 @@ function Connect-Transit($W, [string]$role) {
   Dbg "transit: secure channel established"
 }
 
-function New-NonceHex([uint64]$nonce) {
-  return ("0" * 32) + $nonce.ToString("x16")
-}
-
 function Send-TRecord($W, [string]$keyHex, [ref]$nonce, [byte[]]$plaintext) {
-  $nonceHex = New-NonceHex ([uint64]$nonce.Value)
-  $nonce.Value = [uint64]$nonce.Value + 1
-  $b64 = [Convert]::ToBase64String($plaintext)
-  $resp = Call-Crypto @{op="encrypt_nonce"; key_hex=$keyHex; nonce_hex=$nonceHex; plaintext_b64=$b64}
-  $cipher = Convert-HexToBytes ([string]$resp.body_hex)
+  $counter = [uint64]$nonce.Value
+  $nonce.Value = $counter + [uint64]1
+  $key = [Convert]::FromHexString($keyHex)
+  $cipher = [PSWormhole.Crypto]::SecretBoxSealCounter($key, $counter, $plaintext)
   $len = $cipher.Length
   $lenBytes = [byte[]]@(
     [byte](($len -shr 24) -band 0xff),
@@ -410,10 +944,10 @@ function Receive-TRecord($W, [string]$keyHex, [ref]$nonce) {
   $len = ([int]$lb[0] -shl 24) -bor ([int]$lb[1] -shl 16) -bor ([int]$lb[2] -shl 8) -bor [int]$lb[3]
   if ($len -lt 0) { throw "bad transit record length" }
   $cipher = Read-ExactlyBytes $W.Stream $len
-  $nonceHex = New-NonceHex ([uint64]$nonce.Value)
-  $nonce.Value = [uint64]$nonce.Value + 1
-  $resp = Call-Crypto @{op="decrypt_nonce"; key_hex=$keyHex; nonce_hex=$nonceHex; body_hex=(Convert-BytesToHex $cipher)}
-  return ,([Convert]::FromBase64String([string]$resp.plaintext_b64))
+  $counter = [uint64]$nonce.Value
+  $nonce.Value = $counter + [uint64]1
+  $key = [Convert]::FromHexString($keyHex)
+  return ,([PSWormhole.Crypto]::SecretBoxOpenCounter($key, $counter, $cipher))
 }
 
 function Send-FileOverTransit($W, [string]$path, [long]$filesize) {
@@ -501,6 +1035,7 @@ $W = @{
   TransitRelay = $TransitRelay
   Side = $null
   KeyHex = $null
+  Spake = $null
   TxPhase = 0
   TransitSide = $null
   TransitKey = $null
@@ -650,6 +1185,5 @@ finally {
   try { if ($W.Tcp) { $W.Tcp.Dispose() } } catch {}
   try { if ($W.Ws) { $W.Ws.Dispose() } } catch {}
   try { if ($W.Cts) { $W.Cts.Dispose() } } catch {}
-  Stop-CryptoHelper
 }
 Write-Host "Done." -ForegroundColor Cyan
